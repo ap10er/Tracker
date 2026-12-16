@@ -2,8 +2,6 @@ package com.ap10er.tracker.service;
 
 import com.ap10er.tracker.config.WildberriesProperties;
 import com.ap10er.tracker.model.CartItem;
-import com.ap10er.tracker.repository.CartItemRepository;
-import com.microsoft.playwright.Browser;
 import com.microsoft.playwright.BrowserContext;
 import com.microsoft.playwright.BrowserType;
 import com.microsoft.playwright.ElementHandle;
@@ -14,15 +12,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
+import java.io.IOException;
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Optional;
-import java.util.Set;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -33,52 +29,65 @@ public class WildberriesCartScanner {
 
     private static final Pattern SKU_FROM_URL = Pattern.compile("/catalog/(\\d{5,})");
 
-    private static final Pattern PRICE = Pattern.compile("(\\d{1,3}(?:[\\s\\u00A0]\\d{3})+[.,]\\d{1,2}|\\d+[.,]\\d{1,2}|\\d+)");
+    private static final String[] CARD_SELECTORS = {
+            "[data-basket-item-id]",
+            "[class*='listItemWrap']",
+            "[class*='listItemGood']",
+            ".basket__item",
+            "[class*='basket__item']",
+            "[class*='basket-item']",
+            "[data-bag-item]",
+            "[class*='basketItem']",
+            "[class*='cartItem']",
+            "[class*='productCard']",
+            "[class*='goodsItem']",
+            "[class*='itemWrap']",
+            "a[href*='/catalog/']"
+    };
+
+    private static final String[] EMPTY_CART_MARKERS = {
+            "корзина пуста",
+            "в корзине пока ничего нет",
+            "в корзине пусто",
+            "пока нет товаров",
+            "добавьте товары в корзину",
+            "начните покупать"
+    };
 
     private final WildberriesProperties props;
-    private final CartItemRepository repository;
+    private final CartStorageService storageService;
 
-    public WildberriesCartScanner(WildberriesProperties props, CartItemRepository repository) {
+    public WildberriesCartScanner(WildberriesProperties props, CartStorageService storageService) {
         this.props = props;
-        this.repository = repository;
+        this.storageService = storageService;
     }
 
-    public void scanAndSave() throws java.io.IOException {
-        log.info("Конфигурация Wildberries: cartUrl={}, storageStatePath={}, headless={}",
-                props.getCartUrl(), props.getStorageStatePath(), props.isHeadless());
+    public void scanAndSave() throws IOException {
+        log.info("Конфигурация Wildberries: cartUrl={}, userDataDir={}, headless={}",
+                props.getCartUrl(), props.getUserDataDir(), props.isHeadless());
 
-        if (props.getStorageStatePath() == null || props.getStorageStatePath().isBlank()) {
-            throw new IllegalStateException("Не задан wildberries.storage-state-path в application.properties");
+        if (props.getUserDataDir() == null || props.getUserDataDir().isBlank()) {
+            throw new IllegalStateException("Не задан wildberries.user-data-dir в application.properties");
         }
         if (props.getCartUrl() == null || props.getCartUrl().isBlank()) {
             throw new IllegalStateException("Не задан wildberries.cart-url в application.properties");
         }
 
-        Path storageState = Path.of(props.getStorageStatePath());
-        if (!Files.exists(storageState)) {
-            throw new IllegalStateException(
-                    "Не найден файл storageState: " + storageState.toAbsolutePath()
-            );
-        }
+        Path profileDir = Path.of(props.getUserDataDir()).toAbsolutePath();
+        Files.createDirectories(profileDir);
 
         try (Playwright playwright = Playwright.create()) {
-            Browser browser = playwright.chromium().launch(
-                    new BrowserType.LaunchOptions().setHeadless(props.isHeadless())
-            );
-
-            Browser.NewContextOptions contextOptions = new Browser.NewContextOptions()
-                    .setStorageStatePath(storageState)
+            BrowserType.LaunchPersistentContextOptions options = new BrowserType.LaunchPersistentContextOptions()
+                    .setHeadless(props.isHeadless())
                     .setLocale("ru-RU")
                     .setViewportSize(1440, 900);
-
-            try (BrowserContext context = browser.newContext(contextOptions)) {
-                Page page = context.newPage();
+            try (BrowserContext context = playwright.firefox().launchPersistentContext(profileDir, options)) {
+                Page page = context.pages().isEmpty() ? context.newPage() : context.pages().get(0);
 
                 log.info("Открываем корзину Wildberries: {}", props.getCartUrl());
                 page.navigate(props.getCartUrl());
                 page.waitForLoadState(LoadState.DOMCONTENTLOADED);
                 // Wildberries — SPA: карточки корзины рендерятся JS после DOMContentLoaded.
-                // Небольшая фиксированная пауза без проверок антибота и повторов.
                 page.waitForTimeout(8000);
                 String actualUrl = page.url();
                 String title = page.title();
@@ -86,8 +95,8 @@ public class WildberriesCartScanner {
                 log.info("Заголовок страницы: {}", title);
 
                 if (!actualUrl.contains("/lk/basket") && !actualUrl.contains("basket")) {
-                    log.error("Страница корзины не открылась: фактический URL={} (ожидалась корзина). "
-                            + "БД не изменена. Проверьте файл сессии {}", actualUrl, storageState.toAbsolutePath());
+                    log.error("Страница корзины не открылась: фактический URL={} (ожидалась корзина). БД не изменена.",
+                            actualUrl);
                     throw new IllegalStateException("Wildberries не открыл корзину. БД не изменена.");
                 }
 
@@ -104,99 +113,59 @@ public class WildberriesCartScanner {
                         || html.contains("support-countdown-text")
                         || html.contains("/__wbaas/challenges/antibot/")) {
                     throw new IllegalStateException("Wildberries вернул страницу проверки вместо корзины. "
-                            + "БД и сохранённая сессия не изменены; отчёт не отправляется.");
+                            + "БД не изменена.");
+                }
+
+                String authState = WildberriesSessionSupport.authState(page);
+                log.info("Состояние авторизации Wildberries (_sys_auth): {}", authState);
+                if ("unauth".equalsIgnoreCase(authState)) {
+                    throw new IllegalStateException("Сессия Wildberries не авторизована. Запустите приложение с "
+                            + "wildberries.headless=false, войдите в аккаунт и повторите сканирование.");
                 }
 
                 List<CartItem> items = parseCart(page);
                 log.info("Найдено товаров в корзине Wildberries: {}", items.size());
 
-                // Защита: если ни одной карточки не найдено, считаем это сбоем сканирования
-                // (сессия/рендер/разметка) и НЕ трогаем БД — иначе она опустеет.
                 if (items.isEmpty()) {
+                    if (isEmptyCart(page)) {
+                        log.info("Корзина Wildberries пуста — очищаем таблицу cart_items.");
+                        storageService.clearCart();
+                        return;
+                    }
                     log.error("Карточки товаров не найдены — сканирование считается неудачным, "
                             + "БД не изменена. Проверьте сессию и wildberries-cart-dump.html.");
                     throw new IllegalStateException("Не удалось прочитать товары корзины. БД не изменена.");
                 }
 
-                Path stateTarget = storageState.toAbsolutePath();
-                Path stateTemporary = Files.createTempFile(stateTarget.getParent(), "wb-session-", ".tmp");
-                try {
-                    context.storageState(new BrowserContext.StorageStateOptions()
-                            .setIndexedDB(true).setPath(stateTemporary));
-                    try {
-                        Files.move(stateTemporary, stateTarget,
-                                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                    } catch (java.nio.file.AtomicMoveNotSupportedException e) {
-                        Files.move(stateTemporary, stateTarget,
-                                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                    }
-                    log.info("Сессия Wildberries обновлена для следующего запуска");
-                } finally {
-                    Files.deleteIfExists(stateTemporary);
-                }
-
-                Set<String> scannedArticles = new HashSet<>();
-                for (CartItem item : items) {
-                    scannedArticles.add(item.getArticle());
-                    Optional<CartItem> existing = repository.findById(item.getArticle());
-                    if (existing.isPresent()) {
-                        CartItem e = existing.get();
-                        BigDecimal currentPrice = item.getPrice();
-                        BigDecimal historicalMin = e.getMinPrice() != null ? e.getMinPrice() : currentPrice;
-                        BigDecimal newMin = currentPrice.min(historicalMin);
-
-                        e.setName(item.getName());
-                        e.setPrice(currentPrice);
-                        e.setMinPrice(newMin);
-                        repository.save(e);
-                        log.info("Обновлён: {} | {} | текущая={} | минимум={} | новый минимум={}",
-                                e.getName(), e.getArticle(), currentPrice, historicalMin, newMin);
-                    } else {
-                        item.setMinPrice(item.getPrice());
-                        repository.save(item);
-                        log.info("Добавлен: {} | {} | текущая={} | минимум={}",
-                                item.getName(), item.getArticle(), item.getPrice(), item.getMinPrice());
-                    }
-                }
-
-                List<CartItem> stale = repository.findAll().stream()
-                        .filter(dbItem -> !scannedArticles.contains(dbItem.getArticle()))
-                        .toList();
-                if (!stale.isEmpty()) {
-                    repository.deleteAll(stale);
-                    for (CartItem removed : stale) {
-                        log.info("Удалён (нет в корзине): {} | {}", removed.getName(), removed.getArticle());
-                    }
-                }
-                log.info("Сканирование завершено, всего в БД: {}", repository.count());
-            } finally {
-                browser.close();
+                storageService.syncCart(items);
+                log.info("Сканирование завершено, обработано товаров: {}", items.size());
             }
         }
+    }
+
+    private boolean isEmptyCart(Page page) {
+        try {
+            if (page.querySelector("[class*='emptyBasket'], [class*='emptyCart'], "
+                    + "[class*='basketEmpty'], [class*='empty-basket']") != null) {
+                return true;
+            }
+            String text = page.innerText("body").toLowerCase(Locale.ROOT);
+            for (String marker : EMPTY_CART_MARKERS) {
+                if (text.contains(marker)) {
+                    return true;
+                }
+            }
+        } catch (Exception e) {
+            log.warn("Не удалось проверить пустоту корзины: {}", e.getMessage());
+        }
+        return false;
     }
 
     private List<CartItem> parseCart(Page page) {
         List<CartItem> result = new ArrayList<>();
 
-        String[] cardSelectors = {
-                "[data-basket-item-id]",
-                "[class*='listItemWrap']",
-                "[class*='listItemGood']",
-                ".basket__item",
-                "[class*='basket__item']",
-                "[class*='basket-item']",
-                "[data-bag-item]",
-                "[class*='basketItem']",
-                "[class*='cartItem']",
-                "[class*='productCard']",
-                "[class*='goodsItem']",
-                "[class*='itemWrap']",
-                "a[href*='/catalog/']"
-        };
-
         List<ElementHandle> cards = List.of();
-        for (String selector : cardSelectors) {
+        for (String selector : CARD_SELECTORS) {
             List<ElementHandle> found = page.querySelectorAll(selector);
             log.info("Селектор {}: найдено {}", selector, found.size());
             if (!found.isEmpty()) {
@@ -223,7 +192,8 @@ public class WildberriesCartScanner {
                 String name = extractName(card, link);
                 BigDecimal price = extractPrice(card);
                 if (price == null || price.compareTo(BigDecimal.ZERO) <= 0) {
-                    price = new BigDecimal("0.01");
+                    log.warn("Не удалось определить цену товара {} — позиция пропущена", article);
+                    continue;
                 }
                 result.add(new CartItem(name, article, price));
             } catch (Exception e) {
@@ -266,7 +236,9 @@ public class WildberriesCartScanner {
         }
         if (link != null) {
             String alt = link.getAttribute("title");
-            if (alt != null && !alt.isBlank()) return alt.trim();
+            if (alt != null && !alt.isBlank()) {
+                return alt.trim();
+            }
         }
         String imgAlt = card.getAttribute("alt");
         return imgAlt != null && !imgAlt.isBlank() ? imgAlt.trim() : "(без названия)";
@@ -274,9 +246,10 @@ public class WildberriesCartScanner {
 
     private BigDecimal extractPrice(ElementHandle card) {
         ElementHandle priceEl = card.querySelector("[class*='listItemPriceWithoutWallet']");
-        String text = firstTextNode(priceEl);
-        BigDecimal parsed = parsePrice(text);
-        if (parsed != null) return parsed;
+        BigDecimal parsed = PriceParser.parse(firstTextNode(priceEl));
+        if (parsed != null) {
+            return parsed;
+        }
 
         String[] priceSelectors = {
                 "[class*='listItemPrice']:not([class*='priceOld'])",
@@ -285,17 +258,25 @@ public class WildberriesCartScanner {
         };
         for (String sel : priceSelectors) {
             ElementHandle el = card.querySelector(sel);
-            if (el == null) continue;
+            if (el == null) {
+                continue;
+            }
             String candidate = firstTextNode(el);
-            if (candidate.isBlank() || candidate.contains("Нет в наличии")) continue;
-            parsed = parsePrice(candidate);
-            if (parsed != null) return parsed;
+            if (candidate.isBlank() || candidate.contains("Нет в наличии")) {
+                continue;
+            }
+            parsed = PriceParser.parse(candidate);
+            if (parsed != null) {
+                return parsed;
+            }
         }
         return null;
     }
 
     private String firstTextNode(ElementHandle el) {
-        if (el == null) return "";
+        if (el == null) {
+            return "";
+        }
         Object value = el.evaluate(
                 "node => { " +
                         "  const target = node.querySelector('span') || node; " +
@@ -306,25 +287,5 @@ public class WildberriesCartScanner {
                         "}"
         );
         return value == null ? "" : value.toString().trim();
-    }
-
-    private BigDecimal parsePrice(String raw) {
-        if (raw == null) return null;
-        String normalized = raw.replace("\u00A0", " ").trim();
-        Matcher m = PRICE.matcher(normalized);
-        if (!m.find()) return null;
-        String found = m.group(1).replace(" ", "").replace("\u00A0", "");
-        int sep = Math.max(found.lastIndexOf('.'), found.lastIndexOf(','));
-        String decimal;
-        if (sep < 0) {
-            decimal = found + ".00";
-        } else {
-            decimal = found.substring(0, sep) + "." + found.substring(sep + 1);
-        }
-        try {
-            return new BigDecimal(decimal).setScale(2, RoundingMode.HALF_UP);
-        } catch (NumberFormatException e) {
-            return null;
-        }
     }
 }
