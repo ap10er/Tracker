@@ -6,7 +6,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 public class WildberriesProperties {
 
     private String cartUrl = "https://www.wildberries.by/lk/basket";
-    private String storageStatePath = "./wildberries-storage-state.json";
+    private String userDataDir = "./wildberries-profile";
     private boolean headless = true;
 
     public String getCartUrl() {
@@ -17,12 +17,12 @@ public class WildberriesProperties {
         this.cartUrl = cartUrl;
     }
 
-    public String getStorageStatePath() {
-        return storageStatePath;
+    public String getUserDataDir() {
+        return userDataDir;
     }
 
-    public void setStorageStatePath(String storageStatePath) {
-        this.storageStatePath = storageStatePath;
+    public void setUserDataDir(String userDataDir) {
+        this.userDataDir = userDataDir;
     }
 
     public boolean isHeadless() {

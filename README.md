@@ -11,197 +11,158 @@
 
 ## Что делает
 
-- Открывает корзину Wildberries в headless Chromium.
-- Использует сохранённую сессию (`wildberries-storage-state.json`) — авторизация не требуется при каждом запуске; после успешного сканирования сессия автоматически обновляется.
-- Собирает с товаров в корзине:
-  - название,
-  - артикул (из ссылки `/catalog/<id>` или из атрибутов `data-basket-item-id`, `data-product-id`, `data-sku`, `data-id`),
-  - текущую цену.
-- Записывает/обновляет данные в таблицу `cart_items` в PostgreSQL:
+- Открывает корзину Wildberries в headless Firefox через Playwright.
+- Использует постоянный профиль браузера (`./wildberries-profile`) — cookies, localStorage, sessionStorage и IndexedDB сохраняются между запусками, повторная авторизация не требуется.
+- Проверяет авторизацию (`_sys_auth` в localStorage): при анонимной сессии сканирование прерывается с понятной ошибкой, БД не изменяется.
+- Собирает с товаров в корзине название, артикул и текущую цену.
+- Синхронизирует таблицу `cart_items` в PostgreSQL **одной транзакцией**:
   - новые товары добавляются,
-  - у существующих обновляется текущая цена и пересчитывается `min_price` (минимум за всё время наблюдений),
-  - товары, которых больше нет в корзине, удаляются из БД.
-- Отправляет в Telegram HTML-отчёт со списком товаров: текущая цена, минимальная цена, отметка `🔥 МИНИМУМ` для товаров по минимальной цене и разница с минимумом для остальных.
-- Завершается автоматически после сканирования и отправки отчёта.
+  - у существующих обновляется цена и пересчитывается `min_price`,
+  - товары, которых больше нет в корзине, удаляются.
+- Отличает реально пустую корзину от сбоя парсинга: при пустой корзине таблица очищается и отправляется `📭 Корзина пуста`; при нераспознанной разметке скан считается неудачным и БД не трогается.
+- Отправляет в Telegram HTML-отчёт: текущая цена, минимальная цена, отметка `🔥 МИНИМУМ`, разница с минимумом; длинные списки разбиваются на несколько сообщений.
+- Завершается автоматически с кодом `0` при успехе и `1` при ошибке (при ошибке пытается отправить уведомление в Telegram).
 
 ## Требования
 
 - Java 25+
-- Maven (например, `./mvnw`)
+- Maven (используйте `./mvnw` или `mvnw.cmd`)
 - PostgreSQL
-- Установленные браузеры Playwright (Chromium)
-- Telegram-бот (токен от [@BotFather](https://t.me/BotFather))
+- Firefox для Playwright
+- Telegram-бот (токен от [@BotFather](https://t.me/BotFather)) и chatId получателя
 
 ## Установка браузера Playwright
 
 После первой сборки выполните:
 
 ```bash
-./mvnw exec:java -e -Dexec.mainClass=com.microsoft.playwright.CLI -Dexec.args="install chromium"
+./mvnw exec:java -e -Dexec.mainClass=com.microsoft.playwright.CLI -Dexec.args="install firefox"
 ```
 
-(или `mvn exec:java -Dexec.mainClass=com.microsoft.playwright.CLI -Dexec.args="install chromium"`)
+Для Windows:
+
+```powershell
+.\mvnw.cmd exec:java -e "-Dexec.mainClass=com.microsoft.playwright.CLI" "-Dexec.args=install firefox"
+```
 
 ## Секреты: файл `psw.env`
 
-Пароль БД и токен Telegram-бота не хранятся в репозитории. Они читаются из файла `psw.env`:
-
-- [`TrackerApplication`](src/main/java/com/ap10er/tracker/TrackerApplication.java) загружает `psw.env` из `src/main/resources` до старта Spring-контекста;
-- [`EnvFileEnvironmentPostProcessor`](src/main/java/com/ap10er/tracker/config/EnvFileEnvironmentPostProcessor.java) (регистрируется через [`spring.factories`](src/main/resources/META-INF/spring.factories)) дополнительно подхватывает `psw.env` из рабочей директории (`user.dir`).
-
-Создайте файл `psw.env` в корне проекта (или в `src/main/resources`) со значениями:
+Пароль БД, токен Telegram-бота и chatId получателя хранятся в файле `psw.env` в корне проекта. Файл добавлен в `.gitignore` и не попадает в JAR. Шаблон — [`psw.env.example`](psw.env.example):
 
 ```properties
 DB_USER=postgres
 DB_PASSWORD=<ваш_пароль>
 TELEGRAM_BOT_TOKEN=<токен_бота>
+TELEGRAM_CHAT_ID=<числовой chatId получателя>
 ```
 
-> Файл `psw.env` и `wildberries-storage-state.json` не должны попадать в репозиторий — добавьте их в `.gitignore`.
+Файл подключается стандартным механизмом Spring Boot:
 
-## Как получить `wildberries-storage-state.json`
+```properties
+spring.config.import=optional:file:./psw.env[.properties]
+```
 
-Режимы переключаются автоматически через `wildberries.headless`:
+При запуске из другой рабочей директории или из JAR положите `psw.env` в рабочую директорию либо задайте те же переменные окружения.
 
-1. **Если старый файл сессии был от домена `.ru` — удалите `wildberries-storage-state.json`** (иначе cookies `.ru` будут мешать авторизации на `.by`).
-2. В [`application.properties`](src/main/resources/application.properties) установите `wildberries.headless=false`.
-3. Запустите приложение — откроется видимый браузер с корзиной Wildberries.
-   При `headless=false` сканирование отключено, работает только [`SessionCaptureRunner`](src/main/java/com/ap10er/tracker/runner/SessionCaptureRunner.java). Если файл сессии уже есть, он загружается — так cookies сохраняются между запусками.
-4. Вручную авторизуйтесь в открывшемся окне браузера (даётся до 120 секунд; можно нажать Enter в терминале, чтобы сохранить раньше).
-5. Сессия автоматически сохранится в `wildberries-storage-state.json`.
-6. Установите `wildberries.headless=true` и запустите приложение снова — теперь выполнится сканирование корзины и отправка отчёта в Telegram.
+> Не коммитьте `psw.env`. Если реальные секреты уже попадали в git-историю, токен нужно перевыпустить, пароль сменить, а историю очистить.
+
+## Первичная авторизация Wildberries
+
+1. В [`application.properties`](src/main/resources/application.properties) установите `wildberries.headless=false`.
+2. Запустите приложение — откроется видимый Firefox с корзиной.
+3. Войдите в аккаунт Wildberries. Нажмите Enter в терминале (или подождите до 120 секунд).
+4. Профиль браузера сохранится в `./wildberries-profile` (папка в `.gitignore`). В логе проверьте строку `Состояние авторизации (_sys_auth)` — там не должно быть `unauth`.
+5. Верните `wildberries.headless=true` и запустите приложение — выполнится сканирование и отправка отчёта.
+
+Старый файл `wildberries-storage-state.json` больше не используется — его можно удалить.
 
 ## Настройка
 
 Файл [`src/main/resources/application.properties`](src/main/resources/application.properties):
 
 ```properties
-# ---------------- PostgreSQL ----------------
-spring.datasource.url=jdbc:postgresql://localhost:5433/ozon_tracker
+spring.application.name=Tracker
+spring.config.import=optional:file:./psw.env[.properties]
+
+spring.datasource.url=jdbc:postgresql://localhost:5432/Tracker
 spring.datasource.username=${DB_USER}
 spring.datasource.password=${DB_PASSWORD}
+spring.datasource.driver-class-name=org.postgresql.Driver
 
-# Схема управляется Flyway (миграции в db/migration)
 spring.jpa.hibernate.ddl-auto=none
+spring.jpa.open-in-view=false
+spring.jpa.properties.hibernate.dialect=org.hibernate.dialect.PostgreSQLDialect
+
 spring.flyway.enabled=true
 spring.flyway.locations=classpath:db/migration
 spring.flyway.baseline-on-migrate=true
 
-# ---------------- Wildberries ----------------
 wildberries.cart-url=https://www.wildberries.by/lk/basket
-wildberries.storage-state-path=./wildberries-storage-state.json
+wildberries.user-data-dir=./wildberries-profile
 wildberries.headless=true
 
-# ---------------- Telegram ----------------
 telegram.bot-token=${TELEGRAM_BOT_TOKEN}
 telegram.bot-username=Ozon_trackbot
-telegram.chat-id=826919386
+telegram.chat-id=${TELEGRAM_CHAT_ID:}
 ```
-
-Параметры:
 
 | Параметр | Описание |
 |---|---|
-| `spring.datasource.url` | JDBC-URL PostgreSQL (по умолчанию порт `5433`, база `ozon_tracker`) |
-| `spring.datasource.username` / `password` | Берутся из `psw.env` (`DB_USER`, `DB_PASSWORD`) |
+| `spring.datasource.url` | JDBC-URL PostgreSQL |
+| `DB_USER` / `DB_PASSWORD` | Учётные данные БД из `psw.env` |
 | `wildberries.cart-url` | URL корзины Wildberries |
-| `wildberries.storage-state-path` | Путь к файлу сессии Playwright |
+| `wildberries.user-data-dir` | Папка постоянного профиля Firefox |
 | `wildberries.headless` | `true` — сканирование; `false` — режим захвата сессии |
-| `telegram.bot-token` | Токен бота (из `psw.env`, `TELEGRAM_BOT_TOKEN`) |
+| `TELEGRAM_BOT_TOKEN` | Токен бота из `psw.env` |
 | `telegram.bot-username` | Имя бота (для логов) |
-| `telegram.chat-id` | Числовой chatId получателя отчёта. Если пусто — бот запомнит chatId из первого сообщения, которое вы ему напишете |
-
-> Не публикуйте реальные пароли, токен бота и файл сессии в открытом репозитории.
-
-> Если в `wildberries-storage-state.json` сохранены cookies домена `www.wildberries.ru`, они не подойдут для `.by`. После смены домена заново создайте сессию по инструкции выше.
-
-## Структура проекта
-
-```text
-src/main/java/com/ap10er/tracker/
-├── TrackerApplication.java              # Точка входа Spring Boot, загрузка psw.env
-├── config/
-│   ├── EnvFileEnvironmentPostProcessor.java # Подхват psw.env из рабочей директории
-│   ├── TelegramBotConfig.java           # Регистрация Telegram-бота (long polling)
-│   ├── TelegramProperties.java          # @ConfigurationProperties(prefix = "telegram")
-│   └── WildberriesProperties.java       # @ConfigurationProperties(prefix = "wildberries")
-├── model/CartItem.java                  # JPA-сущность товара (PK — article, поля price, minPrice)
-├── repository/CartItemRepository.java   # Spring Data JPA репозиторий
-├── runner/
-│   ├── CartScanRunner.java              # Сканирование + отчёт в Telegram (headless=true)
-│   └── SessionCaptureRunner.java        # Захват сессии в видимом браузере (headless=false)
-└── service/
-    ├── CartTelegramBot.java             # Формирование и отправка HTML-отчёта в Telegram
-    └── WildberriesCartScanner.java      # Playwright-сканер корзины, расчёт min_price
-
-src/main/resources/
-├── application.properties
-├── META-INF/spring.factories            # Регистрация EnvironmentPostProcessor
-└── db/
-    ├── create-cart-items.sql            # Ручное создание таблицы cart_items
-    └── migration/V1__add_min_price_to_cart_items.sql # Flyway-миграция
-```
+| `TELEGRAM_CHAT_ID` | Числовой chatId получателя отчёта (обязателен) |
 
 ## Запуск
-
-Ошибка `No goals have been specified for this build` означает, что Maven запущен без цели. Используйте одну из команд:
 
 ```bash
 ./mvnw spring-boot:run
 ```
 
-или через системный Maven:
+Для Windows:
 
-```bash
-mvn spring-boot:run
+```powershell
+.\mvnw.cmd spring-boot:run
 ```
 
-> **Для Windows:** используйте `mvnw.cmd spring-boot:run` вместо `./mvnw spring-boot:run`.
-> Переменная `JAVA_HOME` должна быть задана и указывать на установленную JDK 25+.
+Переменная `JAVA_HOME` должна указывать на JDK 25+.
 
-Альтернатива — собрать и запустить JAR:
+Сборка и запуск JAR:
 
 ```bash
 ./mvnw clean package
 java -jar target/Tracker-0.0.1-SNAPSHOT.jar
 ```
 
+Приложение выполняет сканирование один раз и завершается. Для регулярного отслеживания запускайте его по расписанию (cron / Планировщик заданий Windows).
+
 ### Запуск из IntelliJ IDEA
 
 1. `Run` → `Edit Configurations...`
 2. `+` → **Spring Boot**
 3. Main class: `com.ap10er.tracker.TrackerApplication`
-4. Нажмите `Apply` и `Run`
+4. `Apply` → `Run`
 
-Приложение выполнит сканирование один раз при старте, отправит отчёт в Telegram и завершится.
+Рабочая директория должна быть корнем проекта, чтобы нашёлся `./psw.env`.
 
-## Подготовка базы данных
+## База данных и миграции Flyway
 
-Приложение использует базу `ozon_tracker` (имя можно поменять в [`application.properties`](src/main/resources/application.properties)). Если база ещё не создана:
+Создайте пустую базу (если её ещё нет):
 
-1. Подключитесь к PostgreSQL (например, к базе `postgres`) от имени `postgres`.
-2. Выполните:
-   ```sql
-   CREATE DATABASE ozon_tracker;
-   ```
-3. Подключитесь к `ozon_tracker` и выполните [`create-cart-items.sql`](src/main/resources/db/create-cart-items.sql) — он создаст таблицу `cart_items`.
-
-Из терминала это выглядит так:
-
-```bash
-psql -h localhost -p 5433 -U postgres -d postgres -c "CREATE DATABASE ozon_tracker;"
-psql -h localhost -p 5433 -U postgres -d ozon_tracker -f src/main/resources/db/create-cart-items.sql
+```sql
+CREATE DATABASE "Tracker";
 ```
 
-Скрипт таблицы использует `CREATE TABLE IF NOT EXISTS`, поэтому повторный запуск безопасен.
+Схему создаёт Flyway при старте приложения:
 
-### Миграции Flyway
+- [`V1__create_cart_items.sql`](src/main/resources/db/migration/V1__create_cart_items.sql) — создаёт таблицу `cart_items` с актуальной структурой;
+- [`V2__add_min_price_to_cart_items.sql`](src/main/resources/db/migration/V2__add_min_price_to_cart_items.sql) — приводит к актуальной структуре старую таблицу (`id`, `scanned_at`, `min_price`, PK по `article`).
 
-Схема управляется Flyway (`spring.jpa.hibernate.ddl-auto=none`). При старте приложения Flyway применяет недостающие миграции из [`db/migration`](src/main/resources/db/migration):
-
-- [`V1__add_min_price_to_cart_items.sql`](src/main/resources/db/migration/V1__add_min_price_to_cart_items.sql) — приводит `cart_items` к актуальной структуре: `article` становится первичным ключом, удаляются `id` и `scanned_at`, добавляется `min_price` (минимум за всё время).
-
-Итоговая структура таблицы `cart_items`:
+Итоговая структура `cart_items`:
 
 | Колонка | Тип | Описание |
 |---|---|---|
@@ -210,38 +171,82 @@ psql -h localhost -p 5433 -U postgres -d ozon_tracker -f src/main/resources/db/c
 | `price` | `NUMERIC(19,2)` NOT NULL | Текущая цена |
 | `min_price` | `NUMERIC(19,2)` NOT NULL | Минимальная цена за всё время наблюдений |
 
+Файл [`create-cart-items.sql`](src/main/resources/db/create-cart-items.sql) оставлен как ручной fallback и обычно не нужен.
+
 ## Отчёт в Telegram
 
-- Бот работает через long polling ([`TelegramBotConfig`](src/main/java/com/ap10er/tracker/config/TelegramBotConfig.java)).
-- Получатель определяется по `telegram.chat-id`; если он пуст — бот запоминает chatId из первого входящего сообщения.
-- Отчёт формируется в [`CartTelegramBot`](src/main/java/com/ap10er/tracker/service/CartTelegramBot.java): товары сортируются так, что достигшие минимума идут первыми; длинные списки разбиваются на несколько сообщений (лимит Telegram — 4096 символов).
-- Если корзина пуста, отправляется сообщение `📭 Корзина пуста`.
+- Отправка идёт напрямую через Telegram Bot API (`telegrambots-client`), без long polling.
+- Получатель берётся из `TELEGRAM_CHAT_ID`; если он не задан, отчёт не отправляется, приложение завершается с кодом `1`.
+- Товары сортируются так, что достигшие минимума идут первыми; длинные списки разбиваются на сообщения до 4096 символов.
+- HTML-спецсимволы в названиях экранируются.
+- Если корзина пуста, отправляется `📭 Корзина пуста`.
+- При ошибке сканирования отправляется короткое уведомление об ошибке (если chatId задан).
 
 ## Диагностика: товары не находятся
 
-При каждом сканировании сканер сохраняет HTML загруженной страницы в файл `wildberries-cart-dump.html` в корне проекта и пишет в логи:
+При каждом сканировании сохраняется HTML страницы в `wildberries-cart-dump.html` (в `.gitignore`), а в лог пишутся URL, заголовок, состояние `_sys_auth` и количество найденных элементов по каждому селектору.
 
-- фактический URL (после всех редиректов),
-- заголовок страницы,
-- длину HTML,
-- количество элементов по каждому селектору.
+Если в логе `Найдено товаров в корзине Wildberries: 0`:
 
-Если в логах `Найдено товаров в корзине Wildberries: 0`, проверьте по порядку:
+1. Проверьте URL — должна быть корзина, а не логин/капча.
+2. Проверьте `_sys_auth` — при `unauth` повторите авторизацию (`wildberries.headless=false`).
+3. Откройте `wildberries-cart-dump.html`, найдите реальный класс карточки и добавьте селектор в `CARD_SELECTORS` в [`WildberriesCartScanner`](src/main/java/com/ap10er/tracker/service/WildberriesCartScanner.java).
 
-1. **Фактический URL в логе** — должен быть `https://www.wildberries.by/lk/basket`. Если это страница логина/капчи — сессия недействительна.
-2. **`wildberries-storage-state.json`** — должен содержать cookies домена `.by`. Старый файл от `.ru` нужно пересоздать: `wildberries.headless=false`, авторизоваться, сохранить сессию, вернуть `true`.
-3. **`wildberries-cart-dump.html`** — откройте в редакторе, найдите реальный класс карточки товара (например, по названию товара или ссылке `/catalog/`) и добавьте этот селектор в массив `cardSelectors` в [`WildberriesCartScanner`](src/main/java/com/ap10er/tracker/service/WildberriesCartScanner.java).
+Сейчас используются селекторы:
 
-Сейчас используются селекторы (по реальной разметке `wildberries.by`):
+- карточка: `[data-basket-item-id]`, `[class*='listItemWrap']`, `[class*='listItemGood']`, `.basket__item`, `[class*='basket-item']`, `[data-bag-item]`, `[class*='basketItem']`, `[class*='cartItem']`, `[class*='productCard']`, `[class*='goodsItem']`, `[class*='itemWrap']`, `a[href*='/catalog/']`;
+- название: `[class*='goodInfoName']`, `[class*='goodInfoTitle']`, ссылка `a[href*='/catalog/']`;
+- цена: `[class*='listItemPriceWithoutWallet']`, `[class*='listItemPrice']` (кроме `priceOld`), `[class*='finalPrice']`, `[class*='wrapPrice']`.
 
-- карточка товара: `[data-basket-item-id]`, `[class*='listItemWrap']`, `[class*='listItemGood']`, `.basket__item`, `[class*='basket-item']`, `[data-bag-item]`, `[class*='basketItem']`, `[class*='cartItem']`, `[class*='productCard']`, `[class*='goodsItem']`, `[class*='itemWrap']`, `a[href*='/catalog/']`
-- название: `[class*='goodInfoName']`, `[class*='goodInfoTitle']`, ссылка `a[href*='/catalog/']`
-- цена: `[class*='listItemPriceWithoutWallet']`, `[class*='listItemPrice']` (кроме `priceOld`), `[class*='finalPrice']`, `[class*='wrapPrice']` (поддерживаются форматы `302,50 BYN`, `1 234 BYN`, `1 234 ƃ`)
+Парсер цен понимает форматы `302,50 BYN`, `1 234,56 BYN`, `1 234 BYN`, `590`. Если цену определить не удалось, позиция пропускается (цена `0.01` больше не подставляется).
 
-Артикул извлекается из ссылки вида `/catalog/123456789` регулярным выражением `SKU_FROM_URL`, а при его отсутствии — из атрибутов `data-basket-item-id`, `data-product-id`, `data-sku`, `data-id`.
+## Тесты
 
-### Защита от потери данных
+```bash
+./mvnw test
+```
 
-- Если страница корзины не открылась или Wildberries вернул антибот-проверку, сканирование прерывается, **БД и сохранённая сессия не изменяются**, отчёт не отправляется.
-- Если не найдено ни одной карточки товара, сканирование считается неудачным и **БД не изменяется** (иначе таблица опустела бы).
-- Сессия обновляется атомарно (через временный файл), чтобы не повредить `wildberries-storage-state.json`.
+Тесты используют H2 в памяти, отключают раннеры и Telegram-бота, не открывают браузер и не меняют файлы сессии. Есть юнит-тесты на парсер цен и HTML-экранирование.
+
+## Структура проекта
+
+```text
+src/main/java/com/ap10er/tracker/
+├── TrackerApplication.java
+├── config/
+│   ├── TelegramProperties.java
+│   └── WildberriesProperties.java
+├── model/CartItem.java
+├── repository/CartItemRepository.java
+├── runner/
+│   ├── CartScanRunner.java
+│   └── SessionCaptureRunner.java
+└── service/
+    ├── CartStorageService.java
+    ├── CartTelegramBot.java
+    ├── PriceParser.java
+    ├── WildberriesCartScanner.java
+    └── WildberriesSessionSupport.java
+
+src/main/resources/
+├── application.properties
+└── db/
+    ├── create-cart-items.sql
+    └── migration/
+        ├── V1__create_cart_items.sql
+        └── V2__add_min_price_to_cart_items.sql
+
+src/test/java/com/ap10er/tracker/
+├── TrackerApplicationTests.java
+└── service/
+    ├── CartTelegramBotTest.java
+    └── PriceParserTest.java
+
+psw.env.example
+```
+
+## Известные ограничения
+
+- Скрейпинг разметки Wildberries остаётся хрупким: при изменении вёрстки нужно обновлять селекторы.
+- В БД хранятся только текущая и минимальная цена без истории по датам; при удалении товара из корзины его минимум теряется.
+- Приложение одноразовое; расписание запусков настраивается внешне.
