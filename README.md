@@ -7,7 +7,7 @@
 [![Playwright](https://img.shields.io/badge/Playwright-1.55-45ba4b?logo=playwright&logoColor=white)](https://playwright.dev/)
 [![Telegram](https://img.shields.io/badge/Telegram-Bot%20API-26A5E4?logo=telegram&logoColor=white)](https://core.telegram.org/bots/api)
 
-Консольное Java + Spring Boot приложение, которое сканирует корзину Wildberries Беларуси (`https://www.wildberries.by/lk/basket`) через Playwright, сохраняет товары в PostgreSQL, отслеживает **исторический минимум цены** по каждому артикулу и отправляет отчёт в **Telegram**.
+Консольное Java + Spring Boot приложение, которое сканирует корзину Wildberries через Playwright, сохраняет товары в PostgreSQL, отслеживает **исторический минимум цены** по каждому артикулу и отправляет отчёт в **Telegram**.
 
 ## Что делает
 
@@ -20,7 +20,7 @@
   - у существующих обновляется цена и пересчитывается `min_price`,
   - товары, которых больше нет в корзине, удаляются.
 - Отличает реально пустую корзину от сбоя парсинга: при пустой корзине таблица очищается и отправляется `📭 Корзина пуста`; при нераспознанной разметке скан считается неудачным и БД не трогается.
-- Отправляет в Telegram HTML-отчёт: текущая цена, минимальная цена, отметка `🔥 МИНИМУМ`, разница с минимумом; длинные списки разбиваются на несколько сообщений.
+- Отправляет в Telegram HTML-отчёт: текущая цена, минимальная цена, отметка `🔥 МИНИМУМ`, разница с минимумом;
 - Завершается автоматически с кодом `0` при успехе и `1` при ошибке (при ошибке пытается отправить уведомление в Telegram).
 
 ## Требования
@@ -29,7 +29,7 @@
 - Maven (используйте `./mvnw` или `mvnw.cmd`)
 - PostgreSQL
 - Firefox для Playwright
-- Telegram-бот (токен от [@BotFather](https://t.me/BotFather)) и chatId получателя
+- Telegram-бот (токен от [@BotFather] и chatId получателя
 
 ## Установка браузера Playwright
 
@@ -47,7 +47,7 @@
 
 ## Секреты: файл `psw.env`
 
-Пароль БД, токен Telegram-бота и chatId получателя хранятся в файле `psw.env` в корне проекта. Файл добавлен в `.gitignore` и не попадает в JAR. Шаблон — [`psw.env.example`](psw.env.example):
+Пароль БД, токен Telegram-бота и chatId получателя хранятся в файле `psw.env` в корне проекта. Шаблон — [`psw.env.example`](psw.env.example):
 
 ```properties
 DB_USER=postgres
